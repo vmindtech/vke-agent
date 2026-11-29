@@ -24,6 +24,32 @@ With this tool, you can quickly provision both master and worker nodes.`,
 			return
 		}
 
+		// The join secrets are never passed on the command line: the command line comes from the
+		// node's user data, which Nova keeps and serves from the metadata service for the life of the
+		// instance. The only way to get them is the single-use bootstrap token, over HTTPS.
+		if err := utils.RequireHTTPS("--rke2AgentVKEAPIEndpoint", config.RKE2AgentVKEAPIEndpoint); err != nil {
+			logrus.Error("Node bootstrap error:", err)
+			return
+		}
+		if config.Initialize {
+			// The first master sends the application credential to this URL.
+			if err := utils.RequireHTTPS("--vkeCloudAuthURL", config.VkeCloudAuthURL); err != nil {
+				logrus.Error("Node bootstrap error:", err)
+				return
+			}
+		}
+
+		// First of all, while nothing else runs on the node: the token is single-use and short-lived.
+		secrets, err := utils.FetchBootstrapSecrets(config.RKE2AgentVKEAPIEndpoint, config.RKE2ClusterUUID, config.BootstrapToken)
+		if err != nil {
+			logrus.Error("Node bootstrap error:", err)
+			return
+		}
+		config.RKE2Token = secrets.RKE2Token
+		config.ApplicationCredentialID = secrets.ApplicationCredentialID
+		config.ApplicationCredentialKey = secrets.ApplicationCredentialSecret
+		logrus.Info("Node bootstrap completed.")
+
 		if err := utils.UpdateSystem(); err != nil {
 			logrus.Error("System update error:", err)
 			return
@@ -60,14 +86,21 @@ With this tool, you can quickly provision both master and worker nodes.`,
 			return
 		}
 		if config.Initialize {
-			err := utils.PushRKE2Config(
+			// No Keystone token is handed to the node: the kubeconfig push is authorized by the
+			// cluster's own application credential.
+			vkeAPIAuthToken, err := utils.ApplicationCredentialToken(config.VkeCloudAuthURL, config.ApplicationCredentialID, config.ApplicationCredentialKey)
+			if err != nil {
+				logrus.Error("Application credential authentication error:", err)
+				return
+			}
+			err = utils.PushRKE2Config(
 				config.Initialize,
 				config.RKE2AgentType,
 				config.ServerAddress,
 				config.RKE2ClusterName,
 				config.RKE2ClusterUUID,
 				config.RKE2AgentVKEAPIEndpoint,
-				config.RKE2AgentVKEAPIAuthToken,
+				vkeAPIAuthToken,
 			)
 			if err != nil {
 				logrus.Error("RKE2 config push error:", err)
@@ -103,22 +136,19 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&config.Kubeversion, "kubeversion", "", "Kube Version (required)")
 	rootCmd.PersistentFlags().StringVar(&config.TLSSan, "tlsSan", "", "TLS San (required)")
 	rootCmd.PersistentFlags().BoolVar(&config.Initialize, "initialize", false, "Initialize (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2Token, "rke2Token", "", "RKE2 Token (required)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentType, "rke2AgentType", "", "Type (required)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2NodeLabel, "rke2NodeLabel", "", "Node Label (required)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2NodeTaints, "rke2NodeTaints", "", "Node Taints (optional)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterName, "rke2ClusterName", "", "Cluster Name (required)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterUUID, "rke2ClusterUUID", "", "Cluster UUID (required)")
 	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterProjectUUID, "rke2ClusterProjectUUID", "", "Cluster Project UUID (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentVKEAPIEndpoint, "rke2AgentVKEAPIEndpoint", "", "VKE API Endpoint (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentVKEAPIAuthToken, "rke2AgentVKEAPIAuthToken", "", "VKE API Auth Token (required)")
-	rootCmd.PersistentFlags().StringVar(&config.VkeCloudAuthURL, "vkeCloudAuthURL", "", "Vmind Cloud Auth URL (required)")
+	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentVKEAPIEndpoint, "rke2AgentVKEAPIEndpoint", "", "VKE API Endpoint, https only (required)")
+	rootCmd.PersistentFlags().StringVar(&config.VkeCloudAuthURL, "vkeCloudAuthURL", "", "Vmind Cloud Auth URL, https only (required)")
 	rootCmd.PersistentFlags().StringVar(&config.ClusterAutoscalerVersion, "clusterAutoscalerVersion", "", "Cluster Autoscaler Version (required)")
 	rootCmd.PersistentFlags().StringVar(&config.ClusterAgentVersion, "clusterAgentVersion", "", "Cluster Agent Version (required)")
 	rootCmd.PersistentFlags().StringVar(&config.CloudProviderVkeVersion, "cloudProviderVkeVersion", "", "Cloud Provider VKE Version (required)")
-	rootCmd.PersistentFlags().StringVar(&config.ApplicationCredentialID, "applicationCredentialID", "", "Application Credential ID (required)")
-	rootCmd.PersistentFlags().StringVar(&config.ApplicationCredentialKey, "applicationCredentialKey", "", "Application Credential Key (required)")
 	rootCmd.PersistentFlags().StringVar(&config.LoadBalancerFloatingNetworkID, "loadBalancerFloatingNetworkID", "", "LoadBalancer Floating Network ID (required)")
+	rootCmd.PersistentFlags().StringVar(&config.BootstrapToken, "bootstrapToken", "", "Single-use token traded with the VKE API, over HTTPS, for the RKE2 token and, on the first master, the application credential (required)")
 
 	rootCmd.SetHelpCommand(&cobra.Command{Use: "no-help-flag"})
 }

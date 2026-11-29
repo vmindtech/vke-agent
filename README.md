@@ -46,14 +46,25 @@ Follow these steps to build and run the project:
    ```bash
     env GOOS=linux GOARCH=amd64 go build .
     ```
-3. Use the vke-agent command to create Kubernetes nodes:
+3. Use the vke-agent command to create Kubernetes nodes. The first master:
    ```bash
-    ./vke-agent --initialize={{.initiliazeFlag}} --rke2AgentType={{.rke2AgentType}} --rke2Token={{.rke2Token}} --serverAddress={{.serverAddress}} --kubeversion={{.kubeVersion}} --tlsSan={{.serverAddress}} --rke2ClusterName={{.clusterName}} --rke2ClusterUUID={{.clusterUUID}} --rke2ClusterProjectUUID={{.projectUUID}} --rke2AgentVKEAPIEndpoint={{.vkeAPIEndpoint}} --rke2AgentVKEAPIAuthToken={{.authToken}} --rke2NodeLabel={{.rke2NodeLabel}} --vkeCloudAuthURL={{.vkeCloudAuthURL}} --clusterAutoscalerVersion={{.clusterAutoscalerVersion}} --cloudProviderVkeVersion={{.cloudProviderVkeVersion}} --applicationCredentialID={{.applicationCredentialID}} --applicationCredentialKey={{.applicationCredentialKey}}
+    ./vke-agent --initialize=true --rke2AgentType=server --bootstrapToken={{.bootstrapToken}} --serverAddress={{.serverAddress}} --kubeversion={{.kubeVersion}} --tlsSan={{.serverAddress}} --rke2ClusterName={{.clusterName}} --rke2ClusterUUID={{.clusterUUID}} --rke2ClusterProjectUUID={{.projectUUID}} --rke2AgentVKEAPIEndpoint={{.vkeAPIEndpoint}} --rke2NodeLabel={{.rke2NodeLabel}} --vkeCloudAuthURL={{.vkeCloudAuthURL}} --clusterAutoscalerVersion={{.clusterAutoscalerVersion}} --clusterAgentVersion={{.clusterAgentVersion}} --cloudProviderVkeVersion={{.cloudProviderVkeVersion}} --loadBalancerFloatingNetworkID={{.loadBalancerFloatingNetworkID}}
     ```
-   You can use the above command to create the master node. For worker nodes, you can use the following commands:
-      ```bash
-    ./vke-agent --initialize={{.initiliazeFlag}} --rke2AgentType={{.rke2AgentType}} --rke2Token={{.rke2Token}} --serverAddress={{.serverAddress}} --kubeversion={{.kubeVersion}} --tlsSan={{.serverAddress}} --rke2ClusterName={{.clusterName}} --rke2ClusterUUID={{.clusterUUID}} --rke2ClusterProjectUUID={{.projectUUID}} --rke2AgentVKEAPIEndpoint={{.vkeAPIEndpoint}} --rke2AgentVKEAPIAuthToken={{.authToken}} --rke2NodeLabel={{.rke2NodeLabel}} --vkeCloudAuthURL={{.vkeCloudAuthURL}} --clusterAutoscalerVersion={{.clusterAutoscalerVersion}} --cloudProviderVkeVersion={{.cloudProviderVkeVersion}} --applicationCredentialID={{.applicationCredentialID}} --applicationCredentialKey={{.applicationCredentialKey}}
+   Every other node:
+   ```bash
+    ./vke-agent --initialize=false --rke2AgentType={{.rke2AgentType}} --bootstrapToken={{.bootstrapToken}} --serverAddress={{.serverAddress}} --kubeversion={{.kubeVersion}} --tlsSan={{.serverAddress}} --rke2ClusterName={{.clusterName}} --rke2ClusterUUID={{.clusterUUID}} --rke2AgentVKEAPIEndpoint={{.vkeAPIEndpoint}} --rke2NodeLabel={{.rke2NodeLabel}} --rke2NodeTaints={{.rke2NodeTaints}}
     ```
+
+### Bootstrap token
+
+The agent takes no secret on its command line. A node's command line comes from its user data, which Nova keeps for as long as the instance exists and serves from the metadata service to anything on the node that asks. There is no `--rke2Token`, `--rke2AgentVKEAPIAuthToken`, `--applicationCredentialID` or `--applicationCredentialKey` flag; the single-use `--bootstrapToken` is the only way to get those values.
+
+- Before anything else, the agent calls `POST <rke2AgentVKEAPIEndpoint>/cluster/<rke2ClusterUUID>/bootstrap` with the token in the `X-Bootstrap-Token` header and receives the RKE2 token. The first master (`--initialize=true`) also receives the application credential.
+- The token works once. If VKE refuses it, the agent stops; if VKE cannot be reached or answers with a server error, the agent retries for about five minutes.
+- The first master gets its own Keystone token from the application credential (`<vkeCloudAuthURL>/auth/tokens`) to push the kubeconfig.
+- `--rke2AgentVKEAPIEndpoint` has to be an `https` URL, and so does `--vkeCloudAuthURL` on the first master. The agent stops before it sends anything if one of them is not. No setting allows plain `http`, in test environments either.
+
+VKE writes `--bootstrapToken` for every node it creates. A VKE build that still passes the removed flags needs a vke-agent release from before this change.
 
 <!-- LICENSE -->
 ## License
