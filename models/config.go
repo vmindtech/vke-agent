@@ -1,5 +1,7 @@
 package models
 
+// Config is what the agent sets the node up with. Only RKE2AgentVKEAPIEndpoint and BootstrapToken come
+// from the command line; every other field is filled from VKE's answer to the bootstrap exchange.
 type Config struct {
 	ServerAddress string
 	Kubeversion   string

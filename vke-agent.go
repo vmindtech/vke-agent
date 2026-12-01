@@ -24,30 +24,22 @@ With this tool, you can quickly provision both master and worker nodes.`,
 			return
 		}
 
-		// The join secrets are never passed on the command line: the command line comes from the
-		// node's user data, which Nova keeps and serves from the metadata service for the life of the
-		// instance. The only way to get them is the single-use bootstrap token, over HTTPS.
-		if err := utils.RequireHTTPS("--rke2AgentVKEAPIEndpoint", config.RKE2AgentVKEAPIEndpoint); err != nil {
+		// The command line comes from the node's user data, which Nova keeps and serves from the
+		// metadata service for the life of the instance. It says where VKE is and carries a single-use
+		// token, and nothing else: not which cluster this is, not what the node is, and no secret.
+		// All of that comes back for the token, over HTTPS.
+		if err := utils.RequireHTTPS("--vkeAPIEndpoint", config.RKE2AgentVKEAPIEndpoint); err != nil {
 			logrus.Error("Node bootstrap error:", err)
 			return
 		}
-		if config.Initialize {
-			// The first master sends the application credential to this URL.
-			if err := utils.RequireHTTPS("--vkeCloudAuthURL", config.VkeCloudAuthURL); err != nil {
-				logrus.Error("Node bootstrap error:", err)
-				return
-			}
-		}
 
 		// First of all, while nothing else runs on the node: the token is single-use and short-lived.
-		secrets, err := utils.FetchBootstrapSecrets(config.RKE2AgentVKEAPIEndpoint, config.RKE2ClusterUUID, config.BootstrapToken)
+		bootstrap, err := utils.FetchBootstrap(config.RKE2AgentVKEAPIEndpoint, config.BootstrapToken)
 		if err != nil {
 			logrus.Error("Node bootstrap error:", err)
 			return
 		}
-		config.RKE2Token = secrets.RKE2Token
-		config.ApplicationCredentialID = secrets.ApplicationCredentialID
-		config.ApplicationCredentialKey = secrets.ApplicationCredentialSecret
+		applyBootstrap(&config, bootstrap)
 		logrus.Info("Node bootstrap completed.")
 
 		if err := utils.UpdateSystem(); err != nil {
@@ -131,24 +123,32 @@ With this tool, you can quickly provision both master and worker nodes.`,
 	},
 }
 
+// applyBootstrap fills the node's configuration from VKE's answer. None of it has a flag: whatever is on
+// the command line stays readable from the metadata service for as long as the instance exists.
+func applyBootstrap(cfg *models.Config, b *utils.Bootstrap) {
+	cfg.Initialize = b.Initialize
+	cfg.RKE2AgentType = b.RKE2AgentType
+	cfg.ServerAddress = b.ServerAddress
+	cfg.TLSSan = b.ServerAddress
+	cfg.Kubeversion = b.KubeVersion
+	cfg.RKE2NodeLabel = b.NodeLabels
+	cfg.RKE2NodeTaints = b.NodeTaints
+	cfg.RKE2Token = b.RKE2Token
+	cfg.ApplicationCredentialID = b.ApplicationCredentialID
+	cfg.ApplicationCredentialKey = b.ApplicationCredentialSecret
+	cfg.RKE2ClusterName = b.ClusterName
+	cfg.RKE2ClusterUUID = b.ClusterUUID
+	cfg.RKE2ClusterProjectUUID = b.ProjectUUID
+	cfg.VkeCloudAuthURL = b.CloudAuthURL
+	cfg.ClusterAutoscalerVersion = b.ClusterAutoscalerVersion
+	cfg.ClusterAgentVersion = b.ClusterAgentVersion
+	cfg.CloudProviderVkeVersion = b.CloudProviderVkeVersion
+	cfg.LoadBalancerFloatingNetworkID = b.LoadBalancerFloatingNetworkID
+}
+
 func init() {
-	rootCmd.PersistentFlags().StringVar(&config.ServerAddress, "serverAddress", "", "Server Address (required)")
-	rootCmd.PersistentFlags().StringVar(&config.Kubeversion, "kubeversion", "", "Kube Version (required)")
-	rootCmd.PersistentFlags().StringVar(&config.TLSSan, "tlsSan", "", "TLS San (required)")
-	rootCmd.PersistentFlags().BoolVar(&config.Initialize, "initialize", false, "Initialize (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentType, "rke2AgentType", "", "Type (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2NodeLabel, "rke2NodeLabel", "", "Node Label (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2NodeTaints, "rke2NodeTaints", "", "Node Taints (optional)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterName, "rke2ClusterName", "", "Cluster Name (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterUUID, "rke2ClusterUUID", "", "Cluster UUID (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2ClusterProjectUUID, "rke2ClusterProjectUUID", "", "Cluster Project UUID (required)")
-	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentVKEAPIEndpoint, "rke2AgentVKEAPIEndpoint", "", "VKE API Endpoint, https only (required)")
-	rootCmd.PersistentFlags().StringVar(&config.VkeCloudAuthURL, "vkeCloudAuthURL", "", "Vmind Cloud Auth URL, https only (required)")
-	rootCmd.PersistentFlags().StringVar(&config.ClusterAutoscalerVersion, "clusterAutoscalerVersion", "", "Cluster Autoscaler Version (required)")
-	rootCmd.PersistentFlags().StringVar(&config.ClusterAgentVersion, "clusterAgentVersion", "", "Cluster Agent Version (required)")
-	rootCmd.PersistentFlags().StringVar(&config.CloudProviderVkeVersion, "cloudProviderVkeVersion", "", "Cloud Provider VKE Version (required)")
-	rootCmd.PersistentFlags().StringVar(&config.LoadBalancerFloatingNetworkID, "loadBalancerFloatingNetworkID", "", "LoadBalancer Floating Network ID (required)")
-	rootCmd.PersistentFlags().StringVar(&config.BootstrapToken, "bootstrapToken", "", "Single-use token traded with the VKE API, over HTTPS, for the RKE2 token and, on the first master, the application credential (required)")
+	rootCmd.PersistentFlags().StringVar(&config.RKE2AgentVKEAPIEndpoint, "vkeAPIEndpoint", "", "VKE API endpoint, https only (required)")
+	rootCmd.PersistentFlags().StringVar(&config.BootstrapToken, "bootstrapToken", "", "Single-use token traded with the VKE API, over HTTPS, for everything the node needs to join its cluster (required)")
 
 	rootCmd.SetHelpCommand(&cobra.Command{Use: "no-help-flag"})
 }

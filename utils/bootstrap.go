@@ -14,14 +14,64 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// BootstrapSecrets are the values a node needs to join its cluster. VKE hands them out once, in exchange
-// for the single-use token in the node's user data, so they never have to be written into user data:
-// Nova keeps user data for the life of the instance and serves it to anything on the node that asks.
-type BootstrapSecrets struct {
+// Bootstrap is everything a node needs to join its cluster. VKE hands it out once, in exchange for the
+// single-use token in the node's user data, so none of it has to be written into user data: Nova keeps
+// user data for the life of the instance and serves it to anything on the node that asks. User data holds
+// the token and where to redeem it, and says nothing about the cluster or the node.
+type Bootstrap struct {
 	RKE2Token string `json:"rke2Token"`
 	// Set only for the first master, which installs the components that use the credential.
 	ApplicationCredentialID     string `json:"applicationCredentialId"`
 	ApplicationCredentialSecret string `json:"applicationCredentialSecret"`
+
+	// What the node is and how it joins. Initialize is true for the first master only.
+	Initialize    bool   `json:"initialize"`
+	RKE2AgentType string `json:"rke2AgentType"`
+	ServerAddress string `json:"serverAddress"`
+	KubeVersion   string `json:"kubeVersion"`
+	// Comma-separated, the way RKE2 takes them.
+	NodeLabels string `json:"nodeLabels"`
+	NodeTaints string `json:"nodeTaints"`
+
+	// Set only for the first master, which registers the cluster with VKE and installs its components.
+	// A joining node is not told which cluster it is in.
+	ClusterName                   string `json:"clusterName"`
+	ClusterUUID                   string `json:"clusterUuid"`
+	ProjectUUID                   string `json:"projectUuid"`
+	CloudAuthURL                  string `json:"cloudAuthUrl"`
+	ClusterAutoscalerVersion      string `json:"clusterAutoscalerVersion"`
+	CloudProviderVkeVersion       string `json:"cloudProviderVkeVersion"`
+	ClusterAgentVersion           string `json:"clusterAgentVersion"`
+	LoadBalancerFloatingNetworkID string `json:"loadBalancerFloatingNetworkId"`
+}
+
+// check tells whether the answer is enough to set the node up. It is looked at once, when the token is
+// already spent, so that a node with an unusable answer stops here and not half way through its
+// installation.
+func (b *Bootstrap) check() error {
+	if b.RKE2Token == "" {
+		return errors.New("bootstrap response has no RKE2 token")
+	}
+	if b.RKE2AgentType != "server" && b.RKE2AgentType != "agent" {
+		return errors.New("bootstrap response does not say whether the node is an RKE2 server or agent")
+	}
+	if strings.TrimSpace(b.ServerAddress) == "" {
+		return errors.New("bootstrap response has no cluster API address")
+	}
+	if !b.Initialize {
+		return nil
+	}
+	if b.RKE2AgentType != "server" {
+		return errors.New("bootstrap response makes an RKE2 agent the first node of the cluster")
+	}
+	if b.ClusterUUID == "" || b.ClusterName == "" {
+		return errors.New("bootstrap response does not name the cluster the first master registers")
+	}
+	if b.ApplicationCredentialID == "" || b.ApplicationCredentialSecret == "" {
+		return errors.New("bootstrap response has no application credential for the first master")
+	}
+	// The first master sends the application credential to this URL.
+	return RequireHTTPS("the cloud auth URL", b.CloudAuthURL)
 }
 
 // ErrBootstrapTokenRejected means VKE refused the token: it is unknown, expired or already used.
@@ -54,22 +104,23 @@ func RequireHTTPS(name, rawURL string) error {
 	return nil
 }
 
-// FetchBootstrapSecrets trades the node's bootstrap token for its join secrets. The token is consumed by
-// the first successful call, so this runs once, before anything else on the node.
-func FetchBootstrapSecrets(vkeAPIEndpoint, clusterUUID, bootstrapToken string) (*BootstrapSecrets, error) {
-	if vkeAPIEndpoint == "" || clusterUUID == "" || bootstrapToken == "" {
-		return nil, errors.New("bootstrap needs the VKE API endpoint, the cluster UUID and the bootstrap token")
+// FetchBootstrap trades the node's bootstrap token for everything the node needs to join its cluster. The
+// token is all the node presents: it names no cluster, VKE knows which one the token was issued for. The
+// token is consumed by the first successful call, so this runs once, before anything else on the node.
+func FetchBootstrap(vkeAPIEndpoint, bootstrapToken string) (*Bootstrap, error) {
+	if vkeAPIEndpoint == "" || bootstrapToken == "" {
+		return nil, errors.New("bootstrap needs the VKE API endpoint and the bootstrap token")
 	}
 	if err := RequireHTTPS("the VKE API endpoint", vkeAPIEndpoint); err != nil {
 		return nil, err
 	}
-	target := fmt.Sprintf("%s/cluster/%s/bootstrap", strings.TrimRight(vkeAPIEndpoint, "/"), url.PathEscape(clusterUUID))
+	target := strings.TrimRight(vkeAPIEndpoint, "/") + "/node/bootstrap"
 
 	var lastErr error
 	for attempt := 1; attempt <= bootstrapAttempts; attempt++ {
-		secrets, retry, err := fetchBootstrapSecretsOnce(target, bootstrapToken)
+		bootstrap, retry, err := fetchBootstrapOnce(target, bootstrapToken)
 		if err == nil {
-			return secrets, nil
+			return bootstrap, nil
 		}
 		if !retry {
 			return nil, err
@@ -83,7 +134,7 @@ func FetchBootstrapSecrets(vkeAPIEndpoint, clusterUUID, bootstrapToken string) (
 	return nil, fmt.Errorf("node bootstrap failed after %d attempts: %w", bootstrapAttempts, lastErr)
 }
 
-func fetchBootstrapSecretsOnce(target, bootstrapToken string) (secrets *BootstrapSecrets, retry bool, err error) {
+func fetchBootstrapOnce(target, bootstrapToken string) (bootstrap *Bootstrap, retry bool, err error) {
 	r, err := http.NewRequest(http.MethodPost, target, nil)
 	if err != nil {
 		return nil, false, err
@@ -114,13 +165,13 @@ func fetchBootstrapSecretsOnce(target, bootstrapToken string) (secrets *Bootstra
 		return nil, false, fmt.Errorf("read bootstrap response: %w", readErr)
 	}
 	var envelope struct {
-		Data BootstrapSecrets `json:"data"`
+		Data Bootstrap `json:"data"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, false, fmt.Errorf("decode bootstrap response: %w", err)
 	}
-	if envelope.Data.RKE2Token == "" {
-		return nil, false, errors.New("bootstrap response has no RKE2 token")
+	if err := envelope.Data.check(); err != nil {
+		return nil, false, err
 	}
 	return &envelope.Data, false, nil
 }

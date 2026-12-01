@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"os"
@@ -11,13 +12,51 @@ import (
 	"github.com/vmindtech/vke-agent/models"
 )
 
+// rke2InstallScript downloads and runs the RKE2 installer. It is a fixed string: nothing from the node's
+// user data is written into it. A variable so tests can run a harmless stand-in.
+var rke2InstallScript = "curl -sfL https://get.rke2.io | sh -"
+
+// ErrInvalidRKE2Version means the version from the node's user data is not shaped like a version.
+var ErrInvalidRKE2Version = errors.New("the RKE2 version is not a valid version string")
+
+const maxRKE2VersionLen = 64
+
+// validRKE2Version reports whether v is shaped like a version tag ("v1.37.1+rke2r1"). It does not know
+// which versions exist; the installer decides that. An empty version is allowed: the installer then
+// picks its default.
+func validRKE2Version(v string) bool {
+	if len(v) > maxRKE2VersionLen {
+		return false
+	}
+	for i, r := range v {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case i > 0 && strings.ContainsRune(".+-_", r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// rke2InstallCommand builds the command that runs the installer. The version and the node type reach
+// the installer through its environment, where they are data. They used to be concatenated into the
+// shell's command line, where a version such as "v1; some command" ran as root on the node.
+func rke2InstallCommand(version, rke2AgentType string) *exec.Cmd {
+	cmd := exec.Command("sh", "-c", rke2InstallScript)
+	cmd.Env = append(os.Environ(), "INSTALL_RKE2_VERSION="+version, "INSTALL_RKE2_TYPE="+rke2AgentType)
+	return cmd
+}
+
 func RKE2Install(version string, rke2AgentType string) error {
 	logrus.Info("RKE2 Install...")
-	curlCommand := "curl -sfL https://get.rke2.io | INSTALL_RKE2_VERSION=" + version + " INSTALL_RKE2_TYPE=" + rke2AgentType + " sh -"
-	rke2InstallCommand := exec.Command("sh", "-c", curlCommand)
-	rke2InstallCommand.Stdout = os.Stdout
-	rke2InstallCommand.Stderr = os.Stderr
-	return rke2InstallCommand.Run()
+	if !validRKE2Version(version) {
+		return ErrInvalidRKE2Version
+	}
+	installCommand := rke2InstallCommand(version, rke2AgentType)
+	installCommand.Stdout = os.Stdout
+	installCommand.Stderr = os.Stderr
+	return installCommand.Run()
 }
 
 func RKE2ServiceEnable(rke2AgentType string) error {

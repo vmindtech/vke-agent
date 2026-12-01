@@ -31,12 +31,37 @@ func tlsServer(t *testing.T, handler http.Handler) *httptest.Server {
 	return srv
 }
 
-func TestFetchBootstrapSecrets(t *testing.T) {
+// What VKE answers a joining node and the first master with. A joining node is told how to join and
+// nothing about the cluster; the first master is also told which cluster it registers and installs.
+const joinAnswer = `{"data":{"rke2Token":"join-token","initialize":false,"rke2AgentType":"agent",
+	"serverAddress":"hash.vke.example.com","kubeVersion":"v1.30.4+rke2r1",
+	"nodeLabels":"nodegroup-name=workers","nodeTaints":"dedicated=gpu:NoSchedule"}}`
+
+func initAnswer(change func(map[string]any)) string {
+	data := map[string]any{
+		"rke2Token": "join-token", "applicationCredentialId": "ac-1", "applicationCredentialSecret": "app-secret",
+		"initialize": true, "rke2AgentType": "server", "serverAddress": "hash.vke.example.com", "kubeVersion": "v1.30.4+rke2r1",
+		"clusterName": "demo", "clusterUuid": "cid-1", "projectUuid": "proj-1", "cloudAuthUrl": "https://identity.example.com/v3/",
+		"clusterAutoscalerVersion": "3.0.0", "cloudProviderVkeVersion": "1.36.0", "clusterAgentVersion": "0.9.0",
+		"loadBalancerFloatingNetworkId": "pubnet-1",
+	}
+	if change != nil {
+		change(data)
+	}
+	body, err := json.Marshal(map[string]any{"data": data})
+	if err != nil {
+		panic(err)
+	}
+	return string(body)
+}
+
+// The request is the token and nothing else: no cluster in the path, no query, no body.
+func TestFetchBootstrap(t *testing.T) {
 	noWait(t, 3)
 	var calls int32
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)
-		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/cluster/cid-1/bootstrap" {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/node/bootstrap" {
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
 		if got := r.Header.Get("X-Bootstrap-Token"); got != "one-time" {
@@ -45,16 +70,25 @@ func TestFetchBootstrapSecrets(t *testing.T) {
 		if r.URL.RawQuery != "" {
 			t.Errorf("the token must not travel in the URL: %q", r.URL.RawQuery)
 		}
-		_, _ = io.WriteString(w, `{"data":{"rke2Token":"join-token","applicationCredentialId":"ac-1","applicationCredentialSecret":"app-secret"}}`)
+		if sent, _ := io.ReadAll(r.Body); len(sent) != 0 {
+			t.Errorf("the request carries nothing but the token, got a body: %q", sent)
+		}
+		_, _ = io.WriteString(w, initAnswer(nil))
 	}))
 	defer srv.Close()
 
 	// trailing slash on the endpoint must not produce a double slash
-	got, err := FetchBootstrapSecrets(srv.URL+"/api/v1/", "cid-1", "one-time")
+	got, err := FetchBootstrap(srv.URL+"/api/v1/", "one-time")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := BootstrapSecrets{RKE2Token: "join-token", ApplicationCredentialID: "ac-1", ApplicationCredentialSecret: "app-secret"}
+	want := Bootstrap{
+		RKE2Token: "join-token", ApplicationCredentialID: "ac-1", ApplicationCredentialSecret: "app-secret",
+		Initialize: true, RKE2AgentType: "server", ServerAddress: "hash.vke.example.com", KubeVersion: "v1.30.4+rke2r1",
+		ClusterName: "demo", ClusterUUID: "cid-1", ProjectUUID: "proj-1", CloudAuthURL: "https://identity.example.com/v3/",
+		ClusterAutoscalerVersion: "3.0.0", CloudProviderVkeVersion: "1.36.0", ClusterAgentVersion: "0.9.0",
+		LoadBalancerFloatingNetworkID: "pubnet-1",
+	}
 	if *got != want {
 		t.Fatalf("got %+v, want %+v", *got, want)
 	}
@@ -63,24 +97,28 @@ func TestFetchBootstrapSecrets(t *testing.T) {
 	}
 }
 
-func TestFetchBootstrapSecrets_JoiningNodeGetsNoCredential(t *testing.T) {
+func TestFetchBootstrap_JoiningNodeIsToldHowToJoinAndNothingElse(t *testing.T) {
 	noWait(t, 1)
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":{"rke2Token":"join-token"}}`)
+		_, _ = io.WriteString(w, joinAnswer)
 	}))
 	defer srv.Close()
 
-	got, err := FetchBootstrapSecrets(srv.URL, "cid-1", "one-time")
+	got, err := FetchBootstrap(srv.URL, "one-time")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.RKE2Token != "join-token" || got.ApplicationCredentialID != "" || got.ApplicationCredentialSecret != "" {
-		t.Fatalf("unexpected secrets: %+v", *got)
+	want := Bootstrap{
+		RKE2Token: "join-token", RKE2AgentType: "agent", ServerAddress: "hash.vke.example.com", KubeVersion: "v1.30.4+rke2r1",
+		NodeLabels: "nodegroup-name=workers", NodeTaints: "dedicated=gpu:NoSchedule",
+	}
+	if *got != want {
+		t.Fatalf("got %+v, want %+v", *got, want)
 	}
 }
 
 // VKE consumes the token only when it answers 200, so a 5xx or an unreachable VKE is worth retrying.
-func TestFetchBootstrapSecrets_RetriesUntilVKEAnswers(t *testing.T) {
+func TestFetchBootstrap_RetriesUntilVKEAnswers(t *testing.T) {
 	noWait(t, 5)
 	var calls int32
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -88,23 +126,23 @@ func TestFetchBootstrapSecrets_RetriesUntilVKEAnswers(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		_, _ = io.WriteString(w, `{"data":{"rke2Token":"join-token"}}`)
+		_, _ = io.WriteString(w, joinAnswer)
 	}))
 	defer srv.Close()
 
-	got, err := FetchBootstrapSecrets(srv.URL, "cid-1", "one-time")
+	got, err := FetchBootstrap(srv.URL, "one-time")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.RKE2Token != "join-token" {
-		t.Fatalf("unexpected secrets: %+v", *got)
+		t.Fatalf("unexpected answer: %+v", *got)
 	}
 	if n := atomic.LoadInt32(&calls); n != 3 {
 		t.Fatalf("expected 3 requests, got %d", n)
 	}
 }
 
-func TestFetchBootstrapSecrets_GivesUpAfterTheLastAttempt(t *testing.T) {
+func TestFetchBootstrap_GivesUpAfterTheLastAttempt(t *testing.T) {
 	noWait(t, 3)
 	var calls int32
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -113,7 +151,7 @@ func TestFetchBootstrapSecrets_GivesUpAfterTheLastAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := FetchBootstrapSecrets(srv.URL, "cid-1", "one-time"); err == nil {
+	if _, err := FetchBootstrap(srv.URL, "one-time"); err == nil {
 		t.Fatal("expected an error")
 	}
 	if n := atomic.LoadInt32(&calls); n != 3 {
@@ -122,7 +160,7 @@ func TestFetchBootstrapSecrets_GivesUpAfterTheLastAttempt(t *testing.T) {
 }
 
 // A refused token is unknown, expired or already used; asking again cannot change that.
-func TestFetchBootstrapSecrets_RejectedTokenIsNotRetried(t *testing.T) {
+func TestFetchBootstrap_RejectedTokenIsNotRetried(t *testing.T) {
 	noWait(t, 5)
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
 		var calls int32
@@ -130,7 +168,7 @@ func TestFetchBootstrapSecrets_RejectedTokenIsNotRetried(t *testing.T) {
 			atomic.AddInt32(&calls, 1)
 			w.WriteHeader(status)
 		}))
-		_, err := FetchBootstrapSecrets(srv.URL, "cid-1", "used")
+		_, err := FetchBootstrap(srv.URL, "used")
 		srv.Close()
 		if err == nil {
 			t.Fatalf("status %d: expected an error", status)
@@ -144,23 +182,46 @@ func TestFetchBootstrapSecrets_RejectedTokenIsNotRetried(t *testing.T) {
 	}
 }
 
-// After a 200 the token is spent, so an unusable answer is final too.
-func TestFetchBootstrapSecrets_UnusableAnswerIsNotRetried(t *testing.T) {
+// After a 200 the token is spent, so an answer the node cannot be set up with is final too. The node
+// stops here, before it has installed anything.
+func TestFetchBootstrap_UnusableAnswerIsNotRetried(t *testing.T) {
 	noWait(t, 5)
+	without := func(keys ...string) func(map[string]any) {
+		return func(data map[string]any) {
+			for _, key := range keys {
+				delete(data, key)
+			}
+		}
+	}
+	set := func(key string, value any) func(map[string]any) {
+		return func(data map[string]any) { data[key] = value }
+	}
 	for name, body := range map[string]string{
-		"not json":      `<html>gateway</html>`,
-		"no rke2 token": `{"data":{"applicationCredentialId":"ac-1"}}`,
-		"empty":         ``,
+		"not json":                                `<html>gateway</html>`,
+		"empty":                                   ``,
+		"no rke2 token":                           initAnswer(without("rke2Token")),
+		"no node type":                            initAnswer(without("rke2AgentType")),
+		"a node type RKE2 does not have":          initAnswer(set("rke2AgentType", "controller")),
+		"no cluster API address":                  initAnswer(without("serverAddress")),
+		"first master that is an agent":           initAnswer(set("rke2AgentType", "agent")),
+		"first master without a credential":       initAnswer(without("applicationCredentialSecret")),
+		"first master without a cluster":          initAnswer(without("clusterUuid")),
+		"first master without a cluster name":     initAnswer(without("clusterName")),
+		"first master without an auth URL":        initAnswer(without("cloudAuthUrl")),
+		"first master with a plain http auth URL": initAnswer(set("cloudAuthUrl", "http://identity.example.com/v3/")),
 	} {
 		var calls int32
 		srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			atomic.AddInt32(&calls, 1)
 			_, _ = io.WriteString(w, body)
 		}))
-		_, err := FetchBootstrapSecrets(srv.URL, "cid-1", "one-time")
+		got, err := FetchBootstrap(srv.URL, "one-time")
 		srv.Close()
-		if err == nil {
-			t.Fatalf("%s: expected an error", name)
+		if err == nil || got != nil {
+			t.Fatalf("%s: expected an error and no answer, got %+v, %v", name, got, err)
+		}
+		if strings.Contains(err.Error(), "app-secret") || strings.Contains(err.Error(), "join-token") {
+			t.Fatalf("%s: the error carries a secret: %v", name, err)
 		}
 		if n := atomic.LoadInt32(&calls); n != 1 {
 			t.Fatalf("%s: expected 1 request, got %d", name, n)
@@ -168,29 +229,29 @@ func TestFetchBootstrapSecrets_UnusableAnswerIsNotRetried(t *testing.T) {
 	}
 }
 
-func TestFetchBootstrapSecrets_RequiresItsInputs(t *testing.T) {
-	for _, in := range [][3]string{{"", "cid-1", "tok"}, {"https://vke", "", "tok"}, {"https://vke", "cid-1", ""}} {
-		if _, err := FetchBootstrapSecrets(in[0], in[1], in[2]); err == nil {
+func TestFetchBootstrap_RequiresItsInputs(t *testing.T) {
+	for _, in := range [][2]string{{"", "tok"}, {"https://vke", ""}} {
+		if _, err := FetchBootstrap(in[0], in[1]); err == nil {
 			t.Fatalf("expected an error for %v", in)
 		}
 	}
 }
 
 // Errors are logged by the caller; they must never carry the token.
-func TestFetchBootstrapSecrets_ErrorsDoNotContainTheToken(t *testing.T) {
+func TestFetchBootstrap_ErrorsDoNotContainTheToken(t *testing.T) {
 	noWait(t, 2)
 	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	srv := tlsServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 	}))
-	_, err := FetchBootstrapSecrets(srv.URL, "cid-1", token)
+	_, err := FetchBootstrap(srv.URL, token)
 	srv.Close()
 	if err == nil || strings.Contains(err.Error(), token) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
 	// unreachable VKE
-	_, err = FetchBootstrapSecrets(srv.URL, "cid-1", token)
+	_, err = FetchBootstrap(srv.URL, token)
 	if err == nil || strings.Contains(err.Error(), token) {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -291,11 +352,11 @@ func TestSecretsAreNeverSentOverPlainHTTP(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&calls, 1)
-		_, _ = io.WriteString(w, `{"data":{"rke2Token":"join-token"}}`)
+		_, _ = io.WriteString(w, joinAnswer)
 	}))
 	defer srv.Close()
 
-	if _, err := FetchBootstrapSecrets(srv.URL+"/api/v1", "cid-1", "one-time"); !errors.Is(err, ErrNotHTTPS) {
+	if _, err := FetchBootstrap(srv.URL+"/api/v1", "one-time"); !errors.Is(err, ErrNotHTTPS) {
 		t.Errorf("bootstrap: got %v, want ErrNotHTTPS", err)
 	}
 	if _, err := ApplicationCredentialToken(srv.URL+"/v3/", "ac-1", "app-secret"); !errors.Is(err, ErrNotHTTPS) {
