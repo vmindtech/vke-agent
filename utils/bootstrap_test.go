@@ -55,7 +55,8 @@ func initAnswer(change func(map[string]any)) string {
 	return string(body)
 }
 
-// The request is the token and nothing else: no cluster in the path, no query, no body.
+// The request is the token and nothing else: no cluster in the path, no query, and a body that says
+// nothing.
 func TestFetchBootstrap(t *testing.T) {
 	noWait(t, 3)
 	var calls int32
@@ -70,8 +71,13 @@ func TestFetchBootstrap(t *testing.T) {
 		if r.URL.RawQuery != "" {
 			t.Errorf("the token must not travel in the URL: %q", r.URL.RawQuery)
 		}
-		if sent, _ := io.ReadAll(r.Body); len(sent) != 0 {
-			t.Errorf("the request carries nothing but the token, got a body: %q", sent)
+		// An empty JSON object, declared as JSON: a firewall on the way to VKE refuses a POST that has
+		// no body, and the node cannot tell that refusal from VKE's.
+		if sent, _ := io.ReadAll(r.Body); string(sent) != "{}" {
+			t.Errorf("body = %q, want an empty JSON object", sent)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
 		}
 		_, _ = io.WriteString(w, initAnswer(nil))
 	}))

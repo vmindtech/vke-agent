@@ -135,10 +135,14 @@ func FetchBootstrap(vkeAPIEndpoint, bootstrapToken string) (*Bootstrap, error) {
 }
 
 func fetchBootstrapOnce(target, bootstrapToken string) (bootstrap *Bootstrap, retry bool, err error) {
-	r, err := http.NewRequest(http.MethodPost, target, nil)
+	// The token is all the request says. It still has a body, an empty JSON object: a POST without one
+	// is refused by a web application firewall on the way to VKE (Cloudflare answers 403), and the node
+	// would take that answer for VKE refusing its token.
+	r, err := http.NewRequest(http.MethodPost, target, strings.NewReader("{}"))
 	if err != nil {
 		return nil, false, err
 	}
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Bootstrap-Token", bootstrapToken)
 
 	resp, err := httpClient.Do(r)
