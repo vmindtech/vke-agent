@@ -24,6 +24,11 @@ func PushRKE2Config(
 	VKEAPIEndpoint,
 	VKEAPIAuthToken string,
 ) error {
+	// The request carries a Keystone token and the cluster's admin kubeconfig.
+	if err := RequireHTTPS("the VKE API endpoint", VKEAPIEndpoint); err != nil {
+		return err
+	}
+
 	_, err := os.Stat("/etc/rancher/rke2/rke2.yaml")
 	if os.IsNotExist(err) {
 		logrus.Error("RKE2 config file not found")
@@ -98,7 +103,7 @@ func PushRKE2Config(
 
 	if resp.StatusCode != 200 {
 		logrus.Error("KubeConfig response status code error:", resp.StatusCode)
-		return err
+		return fmt.Errorf("VKE answered %d to the kubeconfig push", resp.StatusCode)
 	}
 
 	return nil
